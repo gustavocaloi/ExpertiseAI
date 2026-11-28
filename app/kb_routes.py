@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import asyncio
 import json
+import os
+import time
 from pathlib import Path
 from datetime import date, datetime
 from typing import Any, Optional, Union
@@ -25,6 +27,9 @@ _UPLOAD_JOBS: dict[str, dict[str, Any]] = {}
 _ACTIVE_UPLOAD_JOBS: set[str] = set()
 _UPLOAD_JOBS_DIR = Path(DATA_DIR) / "_upload_jobs"
 _UPLOAD_JOB_STALE_SECONDS = 7200
+_UPLOAD_JOB_LEASE_SECONDS = 60.0
+_UPLOAD_JOB_HEARTBEAT_SECONDS = 15.0
+_INTERNAL_UPLOAD_JOB_KEYS = {"lease_owner", "lease_until"}
 logger = logging.getLogger(__name__)
 
 
@@ -153,17 +158,89 @@ def _upload_job_path(job_id: str) -> Path:
 
 
 def _persist_upload_job(job_id: str, payload: dict[str, Any]) -> None:
+    tmp_path = _UPLOAD_JOBS_DIR / f".{job_id}.{uuid4().hex}.tmp"
     try:
         _UPLOAD_JOBS_DIR.mkdir(parents=True, exist_ok=True)
-        with _upload_job_path(job_id).open("w", encoding="utf-8") as f:
+        with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
+            f.flush()
+        os.replace(tmp_path, _upload_job_path(job_id))
     except Exception:
+        tmp_path.unlink(missing_ok=True)
         logger.exception("Falha ao persistir estado do job %s", job_id)
+
+
+def _read_upload_job_from_disk(job_id: str) -> Optional[dict[str, Any]]:
+    path = _upload_job_path(job_id)
+    if not path.exists():
+        return None
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            payload = json.load(f)
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        logger.exception("Falha ao ler estado do job %s", job_id)
+        return None
+
+
+def _has_valid_lease(payload: dict[str, Any], now_ts: Optional[float] = None) -> bool:
+    lease_until = payload.get("lease_until")
+    if isinstance(lease_until, bool) or not isinstance(lease_until, (int, float)):
+        return False
+    current = time.time() if now_ts is None else now_ts
+    return float(lease_until) > current
+
+
+def _public_upload_job(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if key not in _INTERNAL_UPLOAD_JOB_KEYS}
+
+
+def _owns_upload_job_lease(job_id: str, owner: str) -> bool:
+    disk_payload = _read_upload_job_from_disk(job_id)
+    if disk_payload is None:
+        return False
+    return (
+        disk_payload.get("status") == "processing"
+        and disk_payload.get("lease_owner") == owner
+    )
+
+
+def _renew_upload_job_lease(job_id: str, owner: str) -> bool:
+    disk_payload = _read_upload_job_from_disk(job_id)
+    if disk_payload is None:
+        return False
+    if disk_payload.get("status") != "processing":
+        return False
+    if disk_payload.get("lease_owner") not in (None, owner):
+        return False
+    disk_payload["lease_owner"] = owner
+    disk_payload["lease_until"] = time.time() + _UPLOAD_JOB_LEASE_SECONDS
+    disk_payload["updated_at"] = datetime.utcnow().isoformat() + "Z"
+    _UPLOAD_JOBS[job_id] = disk_payload
+    _persist_upload_job(job_id, disk_payload)
+    return True
+
+
+async def _upload_job_heartbeat_loop(job_id: str, owner: str, lost: asyncio.Event) -> None:
+    try:
+        while True:
+            await asyncio.sleep(_UPLOAD_JOB_HEARTBEAT_SECONDS)
+            if not _renew_upload_job_lease(job_id, owner):
+                lost.set()
+                return
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Falha ao renovar lease do job de upload %s", job_id)
+        lost.set()
 
 
 def _mark_upload_job_failed(job_id: str, payload: dict[str, Any], error_message: str) -> dict[str, Any]:
     payload.update({
         "status": "failed",
+        "stage": "failed",
+        "lease_owner": None,
+        "lease_until": None,
         "updated_at": datetime.utcnow().isoformat() + "Z",
         "error": error_message,
     })
@@ -174,33 +251,37 @@ def _mark_upload_job_failed(job_id: str, payload: dict[str, Any], error_message:
 
 def _load_upload_job(job_id: str) -> Optional[dict[str, Any]]:
     cached = _UPLOAD_JOBS.get(job_id)
-    if cached is not None:
-        return cached
     path = _upload_job_path(job_id)
-    if not path.exists():
+    if cached is not None and (
+        job_id in _ACTIVE_UPLOAD_JOBS
+        or cached.get("status") != "processing"
+        or not path.exists()
+    ):
+        return cached
+    payload = _read_upload_job_from_disk(job_id)
+    if payload is None:
         return None
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            payload = json.load(f)
-        created_at_raw = payload.get("created_at")
-        if created_at_raw and payload.get("status") == "processing":
-            try:
-                created_at = datetime.fromisoformat(str(created_at_raw).replace("Z", "+00:00"))
-            except ValueError:
-                created_at = None
-            if created_at is not None:
-                elapsed = (datetime.utcnow() - created_at.replace(tzinfo=None)).total_seconds()
-                if elapsed > _UPLOAD_JOB_STALE_SECONDS:
-                    payload = _mark_upload_job_failed(
-                        job_id,
-                        payload,
-                        "Processamento excedeu o limite de tempo e foi encerrado. Reenvie o arquivo.",
-                    )
-        _UPLOAD_JOBS[job_id] = payload
-        return payload
-    except Exception:
-        logger.exception("Falha ao carregar estado do job %s", job_id)
-        return None
+    created_at_raw = payload.get("created_at")
+    if (
+        created_at_raw
+        and payload.get("status") == "processing"
+        and job_id not in _ACTIVE_UPLOAD_JOBS
+        and not _has_valid_lease(payload)
+    ):
+        try:
+            created_at = datetime.fromisoformat(str(created_at_raw).replace("Z", "+00:00"))
+        except ValueError:
+            created_at = None
+        if created_at is not None:
+            elapsed = (datetime.utcnow() - created_at.replace(tzinfo=None)).total_seconds()
+            if elapsed > _UPLOAD_JOB_STALE_SECONDS:
+                payload = _mark_upload_job_failed(
+                    job_id,
+                    payload,
+                    "Processamento excedeu o limite de tempo e foi encerrado. Reenvie o arquivo.",
+                )
+    _UPLOAD_JOBS[job_id] = payload
+    return payload
 
 
 def _load_company_upload_jobs(company_id: int, status_filter: Optional[str] = None) -> list[dict[str, Any]]:
@@ -256,14 +337,17 @@ def cleanup_zombie_upload_jobs() -> int:
         return 0
 
     cleaned = 0
+    now_ts = time.time()
     for path in _UPLOAD_JOBS_DIR.glob("*.json"):
         job_id = path.stem
-        payload = _load_upload_job(job_id)
+        payload = _read_upload_job_from_disk(job_id)
         if not isinstance(payload, dict):
             continue
         if payload.get("status") != "processing":
             continue
         if job_id in _ACTIVE_UPLOAD_JOBS:
+            continue
+        if _has_valid_lease(payload, now_ts=now_ts):
             continue
         _mark_upload_job_failed(
             job_id,
@@ -718,31 +802,63 @@ async def upload_document(
     user: TokenData = Depends(require_role("admin", "editor")),
 ):
     _is_scoped_access_allowed(company_id, user)
+    _assert_area_access(company_id, user, area)
+    should_mark_pending = ACCESS_CONTROL_ENABLED and not _can_publish(user)
+    if publicar and not _can_publish(user):
+        raise HTTPException(status_code=403, detail="Somente aprovadores ou administradores podem publicar documentos.")
+    _assert_company_taxonomies(company_id, area, categoria)
+
+    if data_validade is not None and data_validade.strip():
+        try:
+            date.fromisoformat(data_validade.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="data_validade deve estar no formato YYYY-MM-DD.") from exc
+
+    file_name = services.sanitize_upload_filename(file.filename)
+    ext = Path(file_name).suffix.lower()
+    if ext not in services.ALLOWED_KB_UPLOAD_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="Formato inválido. Envie PDF, DOCX, MD ou TXT.")
+    if ext in {".pdf", ".docx"} and not services.DOCLING_ENABLED:
+        raise HTTPException(status_code=409, detail="Conversão de PDF e DOCX está desabilitada nesta instância.")
+
+    tag_list = [item.strip() for item in tags.split(",") if item.strip()] if tags else []
+    max_bytes = max(1, int(services._DOCLING_MAX_FILE_SIZE_BYTES))
+    upload_dir = Path(services.KB_ROOT) / "_tmp_uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    upload_path = upload_dir / f"{uuid4().hex}-{file_name}"
+    job_scheduled = False
+
     try:
-        _assert_area_access(company_id, user, area)
-        should_mark_pending = ACCESS_CONTROL_ENABLED and not _can_publish(user)
-        if publicar and not _can_publish(user):
-            raise HTTPException(status_code=403, detail="Somente aprovadores ou administradores podem publicar documentos.")
-        _assert_company_taxonomies(company_id, area, categoria)
-        tag_list = [item.strip() for item in tags.split(",") if item.strip()] if tags else []
-        file_name = file.filename or "documento"
-        upload_dir = Path(services.KB_ROOT) / "_tmp_uploads"
-        upload_dir.mkdir(parents=True, exist_ok=True)
-        upload_path = upload_dir / f"{uuid4().hex}-{file_name}"
+        size = 0
         with upload_path.open("wb") as f:
             while True:
                 chunk = await file.read(1024 * 1024)
                 if not chunk:
                     break
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Arquivo excede o limite máximo de {max(1, max_bytes // (1024 * 1024))} MB.",
+                    )
                 f.write(chunk)
-        if upload_path.stat().st_size == 0:
-            upload_path.unlink(missing_ok=True)
-            raise ValueError("Arquivo vazio")
+
+        if size == 0:
+            raise HTTPException(status_code=422, detail="Arquivo vazio.")
+
+        try:
+            services.validate_kb_upload_file(upload_path, file_name, max_bytes=max_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
         job_id = uuid4().hex
+        owner = uuid4().hex
+        now_iso = datetime.utcnow().isoformat() + "Z"
 
         _UPLOAD_JOBS[job_id] = {
             "job_id": job_id,
             "status": "processing",
+            "stage": "queued",
             "empresa_id": company_id,
             "document_uuid": document_uuid,
             "slug": slug,
@@ -752,14 +868,33 @@ async def upload_document(
             "file_name": file_name,
             "data_validade": data_validade,
             "publicar": publicar,
-            "created_at": datetime.utcnow().isoformat() + "Z",
-            "updated_at": datetime.utcnow().isoformat() + "Z",
+            "lease_owner": owner,
+            "lease_until": time.time() + _UPLOAD_JOB_LEASE_SECONDS,
+            "created_at": now_iso,
+            "updated_at": now_iso,
         }
         _persist_upload_job(job_id, _UPLOAD_JOBS[job_id])
 
         @background_storage
         async def run_job() -> None:
             _ACTIVE_UPLOAD_JOBS.add(job_id)
+            lost = asyncio.Event()
+            heartbeat = asyncio.create_task(_upload_job_heartbeat_loop(job_id, owner, lost))
+
+            def _on_conversion_start() -> None:
+                if not lost.is_set() and _owns_upload_job_lease(job_id, owner):
+                    _touch_upload_job(
+                        job_id,
+                        {
+                            "stage": "converting",
+                            "updated_at": datetime.utcnow().isoformat() + "Z",
+                        },
+                    )
+
+            def _ensure_still_owned() -> None:
+                if lost.is_set() or not _owns_upload_job_lease(job_id, owner):
+                    raise RuntimeError("Lease de processamento expirada ou cancelada.")
+
             try:
                 logger.info("Iniciando processamento assíncrono do upload %s (%s)", job_id, file_name)
                 result = await services.import_file_to_markdown_path(
@@ -778,7 +913,10 @@ async def upload_document(
                     data_validade=data_validade,
                     content_type=file.content_type,
                     pending_approval=should_mark_pending and not publicar,
+                    on_conversion_start=_on_conversion_start,
+                    abort_check=_ensure_still_owned,
                 )
+                _ensure_still_owned()
                 documento_payload = {**result}
                 if documento_payload.get("title") is not None and documento_payload.get("titulo") is None:
                     documento_payload["titulo"] = documento_payload.get("title")
@@ -792,32 +930,49 @@ async def upload_document(
                         approver_email=_author_email(user),
                     )
                     documento_payload["published_version"] = published_result.get("version", documento_payload.get("published_version", ""))
-                _UPLOAD_JOBS[job_id].update({
-                    "status": "done",
-                    "document_uuid": documento_payload.get("document_uuid"),
-                    "updated_at": datetime.utcnow().isoformat() + "Z",
-                    "documento": documento_payload,
-                })
+                _ensure_still_owned()
+                _touch_upload_job(
+                    job_id,
+                    {
+                        "status": "done",
+                        "stage": "done",
+                        "lease_owner": None,
+                        "lease_until": None,
+                        "document_uuid": documento_payload.get("document_uuid"),
+                        "updated_at": datetime.utcnow().isoformat() + "Z",
+                        "documento": documento_payload,
+                    },
+                )
                 logger.info("Upload concluído com sucesso: %s", job_id)
-                _touch_upload_job(job_id, _UPLOAD_JOBS[job_id])
             except Exception as exc:  # pragma: no cover - depende de runtime de conversão
                 logger.exception("Falha no processamento assíncrono do upload %s", job_id)
-                _UPLOAD_JOBS[job_id].update({
-                    "status": "failed",
-                    "updated_at": datetime.utcnow().isoformat() + "Z",
-                    "error": str(exc),
-                })
-                logger.info("Upload marcado como failed: %s", job_id)
-                _touch_upload_job(job_id, _UPLOAD_JOBS[job_id])
+                if _owns_upload_job_lease(job_id, owner):
+                    _touch_upload_job(
+                        job_id,
+                        {
+                            "status": "failed",
+                            "stage": "failed",
+                            "lease_owner": None,
+                            "lease_until": None,
+                            "updated_at": datetime.utcnow().isoformat() + "Z",
+                            "error": str(exc),
+                        },
+                    )
+                    logger.info("Upload marcado como failed: %s", job_id)
             finally:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
                 _ACTIVE_UPLOAD_JOBS.discard(job_id)
                 upload_path.unlink(missing_ok=True)
                 logger.info("Finalizando processamento assíncrono do upload %s", job_id)
 
         asyncio.create_task(run_job())
+        job_scheduled = True
         return {"job_id": job_id, "status": "processing"}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        await file.close()
+        if not job_scheduled:
+            upload_path.unlink(missing_ok=True)
 
 
 @router.get("/empresas/{company_id}/documentos/upload/{job_id}", tags=["upload"])
@@ -831,7 +986,7 @@ def upload_document_status(
     if not job or job.get("empresa_id") != company_id:
         raise HTTPException(status_code=410, detail="Processamento não encontrado ou reiniciado. Envie o arquivo novamente.")
     _assert_area_access(company_id, user, job.get("area"))
-    return job
+    return _public_upload_job(job)
 
 
 @router.get("/empresas/{company_id}/documentos/processando", tags=["upload"])
