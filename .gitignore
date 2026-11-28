@@ -10,4 +10,3 @@ doc/feat.md
 .DS_Store
 AGENTS.md
 SKILL.md
-tests/test_kb_upload_hardening.py
