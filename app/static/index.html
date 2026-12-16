@@ -870,5 +870,28 @@
         </div>
       </div>
     </div>
+    <dialog id="versionDiffDialog" class="version-diff" aria-labelledby="diffTitle">
+      <header class="diff-header">
+        <div><span class="eyebrow">Histórico de versões</span><h2 id="diffTitle">Comparação</h2></div>
+        <button type="button" id="diffClose" class="ghost">Voltar à linha do tempo</button>
+      </header>
+      <div class="diff-controls">
+        <label>Origem <select id="diffSource"></select></label>
+        <label>Destino <select id="diffTarget"></select></label>
+        <label>Visualização <select id="diffMode"><option value="unified">Unificado</option><option value="split">Lado a lado</option></select></label>
+      </div>
+      <p id="diffStatus" role="status" class="helper"></p>
+      <div id="diffSummary" class="diff-summary"></div>
+      <div class="diff-toolbar">
+        <span class="diff-legend">+ Incluído · − Excluído · Alterado em destaque</span>
+        <button type="button" id="diffPrev" class="ghost">Anterior</button>
+        <span id="diffPosition" aria-live="polite"></span>
+        <button type="button" id="diffNext" class="ghost">Próxima</button>
+      </div>
+      <div id="diffContent" class="diff-content" tabindex="0" aria-label="Conteúdo da comparação"></div>
+      <button type="button" id="diffMore" class="ghost" hidden>Carregar mais trechos</button>
+      <footer class="diff-footer"><button type="button" id="diffEdit" class="ghost">Abrir versão no documento</button></footer>
+    </dialog>
+    <script src="/static/version-diff.js"></script>
   </body>
 </html>

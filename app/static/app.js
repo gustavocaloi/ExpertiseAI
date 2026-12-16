@@ -2646,13 +2646,13 @@ function renderEditHistory(meta) {
     li.className = `timeline-item ${item.published ? 'is-published' : ''}`;
     li.tabIndex = 0;
     li.dataset.version = item.version;
-    li.addEventListener('click', () => {
-      loadVersionForEdit(item.version);
-    });
+    li.setAttribute('role', 'button');
+    li.setAttribute('aria-label', `Comparar versão v${item.version}`);
+    li.addEventListener('click', () => openVersionDiff(item.version));
     li.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
-        loadVersionForEdit(item.version);
+        openVersionDiff(item.version);
       }
     });
     li.innerHTML = `

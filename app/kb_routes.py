@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import db, services
+from .document_diff import compare_versions_text
 from .maintenance import background_storage
 from .config import ACCESS_CONTROL_ENABLED, DATA_DIR
 from .security import TokenData, require_company_access, require_role, user_has_required_role, require_content_module
@@ -918,6 +919,36 @@ def list_document_versions(
         raise HTTPException(status_code=404, detail="Documento não encontrado")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/empresas/{company_id}/documentos/{area}/{categoria}/{slug}/comparacao", tags=["documentos"])
+def compare_document_versions(
+    company_id: int, area: str, categoria: str, slug: str,
+    origem: str = Query(...), destino: str = Query(...),
+    user: TokenData = Depends(require_company_access),
+):
+    _is_scoped_access_allowed(company_id, user)
+    _assert_area_access(company_id, user, area)
+    try:
+        # Both versions are resolved exclusively within this authorized document.
+        meta = services.list_versions(company_id, area, categoria, slug)
+        versions = meta.get("versions", [])
+        def read_version(version):
+            payload = services.read_published_document_content(company_id, area, categoria, slug, version)
+            entry = next(v for v in versions if services._version_matches(v.get("version"), version))
+            return payload["content"], {k: entry.get(k) for k in ("version", "version_uuid", "created_at", "author")}
+        before, source = read_version(origem)
+        after, target = read_version(destino)
+        from .document_diff import paragraphs
+        if not paragraphs(before) or not paragraphs(after):
+            raise HTTPException(status_code=422, detail="Uma das versões não contém texto extraível. Verifique a conversão do documento.")
+        return {"origem": source, "destino": target, **compare_versions_text(before, after)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except OSError:
+        raise HTTPException(status_code=503, detail="Não foi possível ler as versões no momento.")
 
 
 @router.get("/empresas/{company_id}/documentos/{area}/{categoria}/{slug}/conteudo", tags=["documentos"])
