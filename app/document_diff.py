@@ -6,23 +6,14 @@ import re
 
 
 def paragraphs(text: str) -> list[str]:
-    # Preserve Markdown headings and paragraph boundaries; unwrap soft lines.
+    # Keep explicit line breaks, including Markdown hard breaks (backslash).
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ")
-    blocks = re.split(r"\n\s*\n", text.strip())
     result = []
-    for block in blocks:
-        lines = []
-        for line in block.splitlines():
-            line = re.sub(r"[ \t]+", " ", line.strip())
-            if not line:
-                continue
-            if re.match(r"^(#{1,6}\s|[-*+]\s|\d+\.\s|>|\||```)", line):
-                lines.append(line)
-            elif lines and not re.match(r"^(#{1,6}\s|[-*+]\s|\d+\.\s|>|\||```)", lines[-1]):
-                lines[-1] += " " + line
-            else:
-                lines.append(line)
-        result.extend(lines)
+    text = text.replace("\\\n", "\n")
+    for line in text.splitlines():
+        line = re.sub(r"[ \t]+", " ", line.strip())
+        if line:
+            result.append(line)
     return result
 
 

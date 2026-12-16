@@ -15,7 +15,7 @@ def test_insert_delete_change_and_identity():
     assert result["counts"]["changed"] == 1
     assert [p["text"] for p in result["rows"][0]["old"] if p["changed"]] == ["10"]
     assert [p["text"] for p in result["rows"][0]["new"] if p["changed"]] == ["15"]
-    assert not any(compare_text("A\r\nB", "A B")["counts"].values())
+    assert compare_text("A\r\nB", "A B")["counts"]["removed"] == 1
 
 
 def test_large_and_identical():
@@ -91,3 +91,14 @@ def test_responsive_diff_controls_and_layout():
     assert ".diff-controls label { flex-basis: 100%; }" in mobile
     assert '<option value="unified">Unificado</option>' in html
     assert 'aria-labelledby="diffTitle"' in html
+
+
+def test_explicit_line_breaks_and_markdown_hard_breaks():
+    from app.document_diff import paragraphs
+    text = "Título" + chr(92) + "\nPrimeira linha" + chr(92) + "\nSegunda linha"
+    assert paragraphs(text) == ["Título", "Primeira linha", "Segunda linha"]
+    assert paragraphs("Título\r\nPrimeira linha\r\nSegunda linha") == paragraphs(text)
+    result = compare_text(text, text.replace("Segunda", "Terceira"))
+    assert len(result["rows"]) == 3
+    assert result["counts"]["changed"] == 1
+    assert result["rows"][2]["type"] == "changed"
