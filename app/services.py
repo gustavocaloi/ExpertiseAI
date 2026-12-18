@@ -10,11 +10,13 @@ import shutil
 import sys
 import threading
 import time
+import weakref
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Union
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Callable, Dict, Iterable, Optional, Union
 from uuid import uuid4
 
 try:
@@ -30,6 +32,7 @@ from .config import (
     DOCLING_BUNDLED_CACHE_DIR,
     DOCLING_CACHE_DIR,
     DOCLING_ENABLED,
+    DOCLING_MAX_CONCURRENT_JOBS,
     DOCLING_MAX_FILE_SIZE_MB,
     DOCLING_MAX_PAGES,
     DOCLING_OCR_ENABLED,
@@ -56,8 +59,12 @@ _DOCUMENT_TAXONOMIES_HYDRATED: set[int] = set()
 _KB_MAINTENANCE_STATUS: dict[int, Dict[str, Any]] = {}
 _KB_MAINTENANCE_STATUS_LOCK = threading.Lock()
 _DOCLING_MAX_FILE_SIZE_BYTES = max(1, DOCLING_MAX_FILE_SIZE_MB) * 1024 * 1024
+_DOCLING_MAX_CONCURRENT_JOBS = max(1, DOCLING_MAX_CONCURRENT_JOBS)
+_DOCLING_MAX_DOCX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
 _DOCLING_PDF_PAGE_BATCH_SIZE = max(1, DOCLING_PDF_PAGE_BATCH_SIZE)
 _DOCLING_THREADS = max(1, DOCLING_THREADS)
+ALLOWED_KB_UPLOAD_EXTENSIONS = {".pdf", ".docx", ".md", ".txt"}
+_DOCLING_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]]" = weakref.WeakKeyDictionary()
 _DOCLING_WORKER_PATH = Path(__file__).resolve().parent / "docling_worker.py"
 _DOCUMENT_TITLE_MAX_CHARS = 256
 DOCUMENT_INDEX_SCHEMA_VERSION = 2
@@ -1911,6 +1918,96 @@ async def import_file_to_markdown(
     )
 
 
+def sanitize_upload_filename(filename: Optional[str], default: str = "documento") -> str:
+    """Extract a safe single-segment filename across POSIX and Windows path styles."""
+    raw_name = str(filename or "").strip()
+    leaf = PurePosixPath(PureWindowsPath(raw_name).name).name
+    cleaned = "".join(ch for ch in leaf if ord(ch) >= 32 and ch not in {"/", "\\"}).lstrip(". ")
+    if not cleaned or cleaned in {".", ".."}:
+        return default
+    if len(cleaned) <= 180:
+        return cleaned
+    stem = Path(cleaned).stem
+    suffix = Path(cleaned).suffix[:32]
+    max_stem = max(1, 180 - len(suffix))
+    return f"{stem[:max_stem]}{suffix}"
+
+
+def validate_kb_upload_file(
+    file_path: str | Path,
+    filename: str,
+    max_bytes: Optional[int] = None,
+) -> str:
+    """Validate KB upload extension, byte size, magic bytes, and DOCX ZIP integrity."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise ValueError("Arquivo de upload não encontrado.")
+
+    size = path.stat().st_size
+    if size <= 0:
+        raise ValueError("Arquivo vazio")
+
+    limit_bytes = max(1, int(max_bytes if max_bytes is not None else _DOCLING_MAX_FILE_SIZE_BYTES))
+    if size > limit_bytes:
+        raise ValueError("Arquivo excede o tamanho máximo permitido para conversão.")
+
+    safe_name = sanitize_upload_filename(filename)
+    ext = Path(safe_name).suffix.lower()
+    if ext not in ALLOWED_KB_UPLOAD_EXTENSIONS:
+        raise ValueError("Formato inválido. Use PDF, DOCX, MD ou TXT.")
+    if ext in {".pdf", ".docx"} and not DOCLING_ENABLED:
+        raise ValueError("Conversão de PDF e DOCX está desabilitada nesta instância.")
+
+    if ext == ".pdf":
+        with path.open("rb") as handle:
+            header = handle.read(1024)
+        if b"%PDF-" not in header:
+            raise ValueError("Arquivo PDF inválido ou corrompido.")
+    elif ext == ".docx":
+        try:
+            if not zipfile.is_zipfile(path):
+                raise ValueError("Arquivo DOCX inválido ou corrompido.")
+            with zipfile.ZipFile(path, "r") as archive:
+                infos = archive.infolist()
+                if len(infos) > 10_000:
+                    raise ValueError("Arquivo DOCX excede o limite seguro de entradas.")
+                names: set[str] = set()
+                total_uncompressed = 0
+                for info in infos:
+                    entry_name = str(info.filename or "")
+                    normalized_entry = entry_name.replace("\\", "/")
+                    if entry_name.startswith(("/", "\\")) or ".." in PurePosixPath(normalized_entry).parts:
+                        raise ValueError("Arquivo DOCX contém caminho inválido.")
+                    names.add(normalized_entry)
+                    total_uncompressed += max(0, int(info.file_size))
+                if "[Content_Types].xml" not in names or "word/document.xml" not in names:
+                    raise ValueError("Arquivo DOCX inválido ou corrompido.")
+                if total_uncompressed > max(1, int(_DOCLING_MAX_DOCX_UNCOMPRESSED_BYTES)):
+                    raise ValueError("Arquivo DOCX excede o limite seguro de descompactação.")
+        except ValueError:
+            raise
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise ValueError("Arquivo DOCX inválido ou corrompido.") from exc
+    elif ext in {".txt", ".md"}:
+        with path.open("rb") as handle:
+            while chunk := handle.read(65536):
+                if b"\x00" in chunk:
+                    raise ValueError("Arquivo de texto contém bytes binários inválidos.")
+
+    return ext
+
+
+def _get_docling_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(_DOCLING_MAX_CONCURRENT_JOBS))
+    cached = _DOCLING_SEMAPHORES.get(loop)
+    if cached is not None and cached[0] == limit:
+        return cached[1]
+    semaphore = asyncio.Semaphore(limit)
+    _DOCLING_SEMAPHORES[loop] = (limit, semaphore)
+    return semaphore
+
+
 async def import_file_to_markdown_path(
     company_id: int,
     area: Optional[str],
@@ -1927,20 +2024,30 @@ async def import_file_to_markdown_path(
     data_validade: Optional[str] = None,
     content_type: Optional[str] = None,
     pending_approval: bool = False,
+    on_conversion_start: Optional[Callable[[], None]] = None,
+    abort_check: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     normalized_path = Path(file_path)
-    if not normalized_path.exists():
-        raise ValueError("Arquivo de upload não encontrado.")
+    safe_filename = sanitize_upload_filename(filename)
+    ext = validate_kb_upload_file(normalized_path, safe_filename)
 
-    ext = Path(filename or "").suffix.lower()
     if ext in {".txt", ".md"}:
+        if on_conversion_start is not None:
+            on_conversion_start()
         converted = normalized_path.read_text(encoding="utf-8", errors="ignore")
     elif ext in {".pdf", ".docx"} and DOCLING_ENABLED:
-        converted = await _convert_to_markdown_with_docling_file(str(normalized_path), filename or "documento")
+        converted = await _convert_to_markdown_with_docling_file(
+            str(normalized_path),
+            safe_filename,
+            on_acquired=on_conversion_start,
+        )
     else:
         raise ValueError("Formato inválido. Use PDF, DOCX, MD ou TXT.")
 
-    doc_title = title or Path(filename or "documento").stem
+    if abort_check is not None:
+        abort_check()
+
+    doc_title = title or Path(safe_filename).stem
     doc_payload = create_or_update_text_document(
         company_id=company_id,
         area=area,
@@ -1965,7 +2072,7 @@ async def import_file_to_markdown_path(
                 categoria=doc_payload.get("categoria") or (categoria or DEFAULT_CATEGORIA),
                 slug=doc_payload.get("slug") or (slug or DEFAULT_SLUG),
                 source_path=normalized_path,
-                original_name=filename or "documento",
+                original_name=safe_filename,
                 content_type=content_type,
             )
         except Exception:
@@ -2020,9 +2127,16 @@ async def import_file_to_markdown_bytes(
     )
 
 
-async def _run_docling_worker(file_path: str, filename: str) -> str:
-    await asyncio.to_thread(ensure_docling_models_ready)
-    return await _run_docling_worker_once(file_path, filename, allow_retry=True)
+async def _run_docling_worker(
+    file_path: str,
+    filename: str,
+    on_acquired: Optional[Callable[[], None]] = None,
+) -> str:
+    async with _get_docling_semaphore():
+        if on_acquired is not None:
+            on_acquired()
+        await asyncio.to_thread(ensure_docling_models_ready)
+        return await _run_docling_worker_once(file_path, filename, allow_retry=True)
 
 
 async def _run_docling_worker_once(file_path: str, filename: str, allow_retry: bool) -> str:
@@ -2092,20 +2206,26 @@ async def _run_docling_worker_once(file_path: str, filename: str, allow_retry: b
 
 
 async def _convert_to_markdown_with_docling(raw: bytes, filename: str) -> str:
+    safe_filename = sanitize_upload_filename(filename)
     temp_dir = Path(KB_ROOT) / "_tmp_uploads"
     temp_dir.mkdir(parents=True, exist_ok=True)
-    temp_path = temp_dir / f"{uuid4().hex}-{filename or 'documento'}"
+    temp_path = temp_dir / f"{uuid4().hex}-{safe_filename}"
     try:
         with temp_path.open("wb") as f:
             f.write(raw)
-        return await _run_docling_worker(str(temp_path), filename or "documento")
+        return await _run_docling_worker(str(temp_path), safe_filename)
     finally:
         temp_path.unlink(missing_ok=True)
 
 
-async def _convert_to_markdown_with_docling_file(file_path: str, filename: str) -> str:
-    logger.info("Iniciando conversão docling em subprocesso para arquivo: %s", filename)
-    return await _run_docling_worker(file_path, filename)
+async def _convert_to_markdown_with_docling_file(
+    file_path: str,
+    filename: str,
+    on_acquired: Optional[Callable[[], None]] = None,
+) -> str:
+    safe_filename = sanitize_upload_filename(filename)
+    logger.info("Iniciando conversão docling em subprocesso para arquivo: %s", safe_filename)
+    return await _run_docling_worker(file_path, safe_filename, on_acquired=on_acquired)
 
 
 def set_published_version(
